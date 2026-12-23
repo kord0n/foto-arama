@@ -9,6 +9,7 @@ import android.graphics.ImageDecoder
 import android.net.Uri
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import org.json.JSONArray
@@ -17,13 +18,8 @@ import java.io.File
 import java.util.Locale
 import java.util.UUID
 
-const val PAGE_SIZE = 6
 val TR: Locale = Locale.forLanguageTag("tr-TR")
-
-/** Beyaz yazıyla yüksek kontrast veren, birbirinden kolay ayrılan sayfa renkleri. */
-val PAGE_COLORS = listOf(
-    0xFF0B5D3B, 0xFF123F8C, 0xFF8E1B1B, 0xFF5B2A86, 0xFF7A4100, 0xFF005B66, 0xFF8A1457, 0xFF333333,
-).map { it.toInt() }
+const val CUSTOM = "custom"
 
 data class Person(
     val id: String = UUID.randomUUID().toString(),
@@ -31,84 +27,137 @@ data class Person(
     val label: String,
     val number: String,
     val photo: String? = null,
+    /** Fotoğrafın geldiği rehber adresi; CUSTOM ise elle seçilmiştir ve eşitleme dokunmaz. */
+    val photoSrc: String? = null,
+    /** Ad rehberden geliyorsa true; elle değiştirilince eşitleme dokunmaz. */
+    val autoLabel: Boolean = true,
 )
 
 data class Page(
     val id: String = UUID.randomUUID().toString(),
     val title: String,
-    val color: Int,
     val people: List<Person> = emptyList(),
-)
+    /** Rehber grubunun (Google'da etiket) adı; elle kurulan sayfada null. */
+    val group: String? = null,
+    val big: Boolean = false,
+) {
+    val cap get() = if (big) 4 else 6
+    val parts get() = maxOf(1, (people.size + cap - 1) / cap)
+    fun part(n: Int) = people.drop(n * cap).take(cap)
+    fun slot(n: Int) = "$id~$n"
+}
 
 object Store {
     var pages by mutableStateOf<List<Page>>(emptyList()); private set
-    /** Widget eşleşmeleri değişince arayüz yenilensin diye. */
     var widgetTick by mutableIntStateOf(0); private set
+    var lastSync by mutableLongStateOf(0L); private set
     private var loaded = false
 
     private fun prefs(c: Context) = c.getSharedPreferences("store", Context.MODE_PRIVATE)
+    private fun JSONObject.str(k: String) = if (has(k)) getString(k) else null
 
-    fun load(c: Context) {
+    @Synchronized fun load(c: Context) {
         if (loaded) return
         loaded = true
+        lastSync = prefs(c).getLong("lastSync", 0)
         val arr = JSONArray(prefs(c).getString("pages", "[]"))
         pages = List(arr.length()) { i ->
             val o = arr.getJSONObject(i)
             val ps = o.getJSONArray("people")
-            Page(o.getString("id"), o.getString("title"), o.getInt("color"), List(ps.length()) { j ->
+            Page(o.getString("id"), o.getString("title"), List(ps.length()) { j ->
                 val p = ps.getJSONObject(j)
-                Person(p.getString("id"), p.getString("key"), p.getString("label"), p.getString("number"),
-                    if (p.has("photo")) p.getString("photo") else null)
-            })
+                // 1.0 kayıtlarında kaynak bilgisi yok: kullanıcının seçtiği ad ve fotoğrafı koru.
+                Person(p.getString("id"), p.getString("key"), p.getString("label"), p.getString("number"), p.str("photo"),
+                    p.str("src") ?: if (p.has("photo")) CUSTOM else null, p.optBoolean("auto", false))
+            }, o.str("group"), o.optBoolean("big", false))
         }
     }
 
-    fun save(c: Context, new: List<Page>) {
+    @Synchronized fun save(c: Context, new: List<Page>) {
         pages = new
         val arr = JSONArray()
         new.forEach { pg ->
             val ps = JSONArray()
             pg.people.forEach { p ->
-                ps.put(JSONObject().put("id", p.id).put("key", p.contactKey).put("label", p.label)
-                    .put("number", p.number).apply { p.photo?.let { put("photo", it) } })
+                ps.put(JSONObject().put("id", p.id).put("key", p.contactKey).put("label", p.label).put("number", p.number)
+                    .put("auto", p.autoLabel).putOpt("photo", p.photo).putOpt("src", p.photoSrc))
             }
-            arr.put(JSONObject().put("id", pg.id).put("title", pg.title).put("color", pg.color).put("people", ps))
+            arr.put(JSONObject().put("id", pg.id).put("title", pg.title).put("people", ps).put("big", pg.big).putOpt("group", pg.group))
         }
         prefs(c).edit().putString("pages", arr.toString()).commit()
         val used = new.flatMap { it.people }.mapNotNull { it.photo }.toSet()
-        photoDir(c).listFiles()?.filter { it.name !in used }?.forEach { it.delete() }
+        val old = System.currentTimeMillis() - 3_600_000 // Henüz kaydedilmemiş yeni fotoğrafları silme.
+        photoDir(c).listFiles()?.filter { it.name !in used && it.lastModified() < old }?.forEach { it.delete() }
         PhotoWidget.updateAll(c)
     }
 
-    fun update(c: Context, page: Page) = save(c, pages.map { if (it.id == page.id) page else it })
+    @Synchronized fun edit(c: Context, id: String, f: (Page) -> Page) = save(c, pages.map { if (it.id == id) f(it) else it })
     fun person(id: String) = pages.firstNotNullOfOrNull { pg -> pg.people.find { it.id == id } }
-    fun nextColor() = PAGE_COLORS.firstOrNull { c -> pages.none { it.color == c } } ?: PAGE_COLORS[pages.size % PAGE_COLORS.size]
 
-    // Widget <-> sayfa
-    fun pageOf(c: Context, widgetId: Int): Page? =
-        prefs(c).getString("w_$widgetId", null)?.let { id -> pages.find { it.id == id } }
-    fun assign(c: Context, widgetId: Int, pageId: String) {
-        prefs(c).edit().putString("w_$widgetId", pageId).commit(); widgetTick++
+    /** Rehberdeki son hali sayfalara işler. Rehber okunamazsa hiçbir şeyi değiştirmez. */
+    fun sync(c: Context) {
+        load(c)
+        val book = runCatching { loadBook(c) }.getOrNull() ?: return
+        synchronized(this) {
+            val new = pages.map { merge(c, it, book) }
+            lastSync = System.currentTimeMillis()
+            prefs(c).edit().putLong("lastSync", lastSync).commit()
+            if (new != pages) save(c, new)
+        }
     }
+
+    private fun merge(c: Context, pg: Page, book: Book): Page {
+        val members = pg.group?.let { g -> book.groups.find { it.title == g }?.members }.orEmpty()
+        val taken = HashSet<String>()
+        val kept = pg.people.mapNotNull { p ->
+            // Kişi başka hesaba taşınınca anahtarı değişir; o zaman numaradan bul.
+            val pool = if (members.isNotEmpty()) members else book.contacts
+            val ct = pool.find { it.key == p.contactKey } ?: pool.find { x -> x.numbers.any { digits(it) == digits(p.number) } }
+            when {
+                ct == null -> if (members.isNotEmpty()) null else p // Grup boş ya da kayıpsa son hali koru.
+                !taken.add(ct.key) -> null
+                else -> refresh(c, p, ct)
+            }
+        }
+        val added = toPeople(c, members.filter { it.key !in taken })
+        return pg.copy(people = fixNames(kept + added, book))
+    }
+
+    private fun refresh(c: Context, p: Person, ct: Contact): Person {
+        val number = ct.numbers.find { digits(it) == digits(p.number) } ?: ct.numbers.first()
+        val src = ct.photo?.toString()
+        val base = p.copy(contactKey = ct.key, number = number, label = if (p.autoLabel) ct.short else p.label)
+        if (p.photoSrc == CUSTOM || p.photoSrc == src) return base
+        if (src == null) return base.copy(photo = null, photoSrc = null)
+        val file = importPhoto(c, ct.photo) ?: return base
+        return base.copy(photo = file, photoSrc = src)
+    }
+
+    // Widget <-> sayfa parçası ("sayfa~0")
+    private fun slotOf(c: Context, w: Int): Pair<Page, Int>? {
+        val s = prefs(c).getString("w_$w", null) ?: return null
+        val page = pages.find { it.id == s.substringBefore('~') } ?: return null
+        return page to (s.substringAfter('~', "0").toIntOrNull() ?: 0)
+    }
+    fun shown(c: Context, w: Int) = slotOf(c, w)
+    fun assign(c: Context, w: Int, slot: String) { prefs(c).edit().putString("w_$w", slot).commit(); widgetTick++ }
     fun unassign(c: Context, ids: IntArray) {
         prefs(c).edit().apply { ids.forEach { remove("w_$it") } }.commit(); widgetTick++
     }
     fun placed(c: Context): Set<String> =
         AppWidgetManager.getInstance(c).getAppWidgetIds(ComponentName(c, PhotoWidget::class.java))
-            .toList().mapNotNull { pageOf(c, it)?.id }.toSet()
+            .toList().mapNotNull { slotOf(c, it)?.let { (p, n) -> p.slot(n) } }.toSet()
 
     /** Çift dokunuşu tek arama sayar. */
     fun allowCall(c: Context): Boolean {
         val now = System.currentTimeMillis()
-        val since = now - prefs(c).getLong("lastCall", 0)
-        if (since in 0..2999) return false
+        if (now - prefs(c).getLong("lastCall", 0) in 0..2999) return false
         prefs(c).edit().putLong("lastCall", now).commit()
         return true
     }
 
     // Fotoğraflar
     private fun photoDir(c: Context) = File(c.filesDir, "photos").apply { mkdirs() }
-    fun photoFile(c: Context, name: String) = File(photoDir(c), name)
 
     fun importPhoto(c: Context, uri: Uri): String? = runCatching {
         val bmp = ImageDecoder.decodeBitmap(ImageDecoder.createSource(c.contentResolver, uri)) { d, info, _ ->
@@ -117,21 +166,16 @@ object Store {
             if (k < 1) d.setTargetSize((info.size.width * k).toInt(), (info.size.height * k).toInt())
         }
         val name = UUID.randomUUID().toString() + ".jpg"
-        photoFile(c, name).outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 90, it) }
+        File(photoDir(c), name).outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 90, it) }
         name
     }.getOrNull()
 
-    fun bitmap(c: Context, name: String?, minSide: Int): Bitmap? {
-        val f = photoFile(c, name ?: return null)
-        val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeFile(f.path, o)
-        if (o.outWidth <= 0) return null
-        val full = BitmapFactory.decodeFile(f.path) ?: return null
-        val k = minSide.toFloat() / minOf(full.width, full.height)
-        val small = if (k < 1) Bitmap.createScaledBitmap(full, (full.width * k).toInt(), (full.height * k).toInt(), true) else full
-        // Uzun kenarı sınırla: widget belleği sınırlı.
-        val cap = minSide * 3 / 2
-        val w = minOf(small.width, cap); val h = minOf(small.height, cap)
-        return Bitmap.createBitmap(small, (small.width - w) / 2, (small.height - h) / 2, w, h)
+    /** Kare kırpılmış fotoğraf. */
+    fun square(c: Context, name: String?, side: Int): Bitmap? {
+        val b = BitmapFactory.decodeFile(File(photoDir(c), name ?: return null).path) ?: return null
+        val s = minOf(b.width, b.height)
+        // Dikey fotoğraflarda yüz genelde ortanın üstündedir.
+        val sq = Bitmap.createBitmap(b, (b.width - s) / 2, (b.height - s) / 4, s, s)
+        return if (s > side) Bitmap.createScaledBitmap(sq, side, side, true) else sq
     }
 }
