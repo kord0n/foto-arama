@@ -11,6 +11,11 @@ class H(SimpleHTTPRequestHandler):
         b = json.dumps(o).encode()
         self.send_response(code); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
     def do_GET(self):
+        if self.path == "/surum.json":  # DENEME_APK: güncelleme denemesinde sunulacak dosya
+            return self.js(200, {"tag_name": "v9.9", "assets": [{"name": "fotografli-arama.apk", "browser_download_url": "http://10.0.2.2:8787/yeni.apk"}]})
+        if self.path == "/yeni.apk":
+            b = open(os.environ["DENEME_APK"], "rb").read()
+            self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); return self.wfile.write(b)
         if not self.path.startswith("/v1/"): return super().do_GET()
         n = self.path[4:]
         if not OK.match(n): return self.js(403, {"error": {"code": 403}})

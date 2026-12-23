@@ -89,7 +89,9 @@ sealed interface Screen {
 
 class MainActivity : ComponentActivity() {
     private var resumes by mutableIntStateOf(0)
-    override fun onResume() { super.onResume(); resumes++ }
+    override fun onResume() { super.onResume(); visible = true; resumes++ }
+    override fun onPause() { visible = false; super.onPause() }
+    companion object { @Volatile var visible = false; private set }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -123,6 +125,14 @@ private fun App(resumes: Int) {
         }
         return
     }
+    // Rehbere yazma izni yalnızca web yönetimi açıkken istenir.
+    val scope = rememberCoroutineScope()
+    var askedWrite by remember { mutableStateOf(false) }
+    val askWrite = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { scope.launch(Dispatchers.IO) { Cloud.tick(c) } }
+    LaunchedEffect(resumes, Cloud.tick) {
+        if (!askedWrite && Cloud.linked(c) && !Cloud.canWrite(c)) { askedWrite = true; askWrite.launch(Manifest.permission.WRITE_CONTACTS) }
+    }
+    LaunchedEffect(resumes) { withContext(Dispatchers.IO) { Updater.check(c, false) } }
     var screen by remember { mutableStateOf<Screen>(Screen.Pages) }
     var book by remember { mutableStateOf<Book?>(null) }
     LaunchedEffect(resumes, ok) {
@@ -244,6 +254,8 @@ private fun PagesScreen(resumes: Int, go: (Screen) -> Unit) {
             if (linked && pages.isEmpty()) Note("Sayfaları web panelinden oluşturun.")
             if (!linked) Item("Sayfa ekle", last = true, lead = { Box(Modifier.size(52.dp), Alignment.Center) { Icon(Icons.Filled.Add, null, tint = MaterialTheme.colorScheme.primary) } }) { go(Screen.Add) }
         }
+        Head("Uygulama")
+        UpdateGroup(resumes)
         Note("Rehberde ad, numara veya fotoğraf değişince ana ekran da kendiliğinden yenilenir." +
             if (placed.isNotEmpty()) "\n\nSayfalar bozulmasın diye telefonun Ayarlar > Ana ekran bölümünden \"Ana ekran düzenini kilitle\" seçeneğini açın." else "")
     }
@@ -252,6 +264,31 @@ private fun PagesScreen(resumes: Int, go: (Screen) -> Unit) {
     if (manual) AlertDialog({ manual = false }, { TextButton({ manual = false }) { Text("Tamam") } },
         title = { Text("Elle ekleyin") },
         text = { Text("Ana ekranda boş yere basılı tutun, Widget'lar içinden Fotoğraflı Arama'yı seçin, sonra sayfayı işaretleyin.") })
+}
+
+@Composable
+private fun UpdateGroup(resumes: Int) {
+    val c = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var busy by remember { mutableStateOf(false) }
+    var ask by remember { mutableStateOf(false) }
+    val new = remember(Updater.tick) { Updater.available(c) }
+    val auto = remember(Updater.tick) { Updater.auto(c) }
+    val msg = remember(Updater.tick) { Updater.message(c) }
+    val allowed = remember(resumes, Updater.tick) { Updater.allowed(c) }
+    fun run(f: () -> Unit) { if (!busy) { busy = true; scope.launch { withContext(Dispatchers.IO) { f() }; busy = false } } }
+    fun update() { if (allowed) run { Updater.install(c) } else ask = true }
+    Group {
+        Item(if (new != null) "Yeni sürüm: $new" else "Güncellemeyi denetle",
+            msg ?: if (busy) "Denetleniyor" else "Kurulu sürüm ${BuildConfig.VERSION_NAME}" + if (new == null) ", güncel" else "",
+            tail = if (new == null) null else ({ Button({ update() }, enabled = !busy) { Text("Güncelle") } })) { if (new != null) update() else run { Updater.check(c, true) } }
+        Item("Kendiliğinden güncelle", if (auto && !allowed) "Açmak için bir kez izin verin" else "Telefon şarjdayken kurulur", true,
+            tail = { Switch(auto && allowed, null) }) { if (!allowed) { Updater.setAuto(c, true); ask = true } else Updater.setAuto(c, !auto) }
+    }
+    if (ask) AlertDialog({ ask = false }, { TextButton({ ask = false
+        c.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.fromParts("package", c.packageName, null)))
+    }) { Text("Ayarları aç") } }, dismissButton = { TextButton({ ask = false }) { Text("Vazgeç") } }, title = { Text("Bir kez izin gerekiyor") },
+        text = { Text("Açılacak ekranda Fotoğraflı Arama için yükleme iznini açıp geri dönün. Uygulama yalnızca kendi yeni sürümlerini kurar.") })
 }
 
 @Composable
@@ -540,7 +577,7 @@ private fun WebScreen(go: (Screen) -> Unit) {
         Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 12.dp)) {
             if (!linked) {
                 Group { Field(project, "Firebase proje kimliği", Modifier.padding(horizontal = 20.dp, vertical = 18.dp)) { project = it.trim().take(64) } }
-                Note("Rehberdeki adlar, numaralar ve fotoğraflar bu telefonda şifrelenir ve kendi Firebase projenize gönderilir. Yalnızca birazdan görünecek kodu bilen açabilir. Telefonun sahibine haber verip onayını alın.")
+                Note("Rehberdeki adlar, numaralar ve fotoğraflar bu telefonda şifrelenir ve kendi Firebase projenize gönderilir. Panelde değiştirdiğiniz ad ve fotoğraflar bu telefonun rehberine yazılabilir. Yalnızca birazdan görünecek kodu bilen açabilir. Telefonun sahibine haber verip onayını alın.")
                 Pill(if (busy) "Bağlanıyor" else "Bağla", Modifier.fillMaxWidth(), project.isNotEmpty() && !busy) { run { Cloud.link(c, project) } }
             } else {
                 Head("Panel kodu")

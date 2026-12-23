@@ -1,6 +1,8 @@
 package com.fotoarama.app
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.net.Uri
 import android.text.format.DateUtils
@@ -140,7 +142,7 @@ object Cloud {
         Store.sync(c)
         val r = room(c) ?: return null
         val err = try {
-            pull(c, r); push(c, r)
+            pull(c, r); applyEdits(c, r); push(c, r)
             prefs(c).edit().putLong("seen", System.currentTimeMillis()).commit()
             null
         } catch (e: javax.crypto.AEADBadTagException) { "Buluttaki veri bu kodla açılamadı"
@@ -181,8 +183,36 @@ object Cloud {
                 }
             }, if (o.isNull("group")) null else o.getString("group"), o.getBoolean("big"))
         }
+        // Rehber değişiklikleri izin gelene kadar telefonda bekler.
+        val edits = edits(c)
+        d.optJSONObject("edits")?.let { e -> e.keys().forEach { k -> edits.put(k, merged(edits.optJSONObject(k), e.getJSONObject(k))) } }
         Store.save(c, pages)
-        prefs(c).edit().putLong("rev", rev).commit()
+        prefs(c).edit().putString("edits", edits.toString()).putLong("rev", rev).remove("failed").commit()
+        if (edits.length() == 0 || !canWrite(c)) Store.sync(c)
+    }
+
+    fun canWrite(c: Context) = c.checkSelfPermission(Manifest.permission.WRITE_CONTACTS) == PackageManager.PERMISSION_GRANTED
+    private fun edits(c: Context) = JSONObject(prefs(c).getString("edits", "{}")!!)
+    private fun merged(old: JSONObject?, new: JSONObject) = (old ?: JSONObject()).apply { new.keys().forEach { put(it, new.get(it)) } }
+
+    /** Panelden gelen ad ve fotoğrafı telefon rehberine yazar. Rehbere yazılan kişinin anahtarı değişebilir. */
+    private fun applyEdits(c: Context, r: Room) {
+        val all = edits(c)
+        if (all.length() == 0 || !canWrite(c)) return
+        val failed = JSONArray(prefs(c).getString("failed", "[]"))
+        for (k in all.keys().asSequence().toList()) {
+            val e = all.getJSONObject(k)
+            val name = e.optString("name").trim().take(80).ifEmpty { null }
+            val photo = e.optString("ph").ifEmpty { null }?.let { h ->
+                require(Regex("[0-9a-f]{32}").matches(h))
+                Store.photoFile(c, fetch(c, r, h)).readBytes()
+            }
+            val now = runCatching { BookWriter.write(c, k, e.optString("num"), name, photo) }.getOrNull()
+            if (now == null) failed.put(name ?: e.optString("was"))
+            else if (now != k) Store.save(c, Store.pages.map { pg -> pg.copy(people = pg.people.map { if (it.contactKey == k) it.copy(contactKey = now) else it }) })
+            all.remove(k)
+            prefs(c).edit().putString("edits", all.toString()).putString("failed", failed.toString()).commit()
+        }
         Store.sync(c)
     }
 
@@ -228,7 +258,8 @@ object Cloud {
         }
         val rev = prefs(c).getLong("rev", 0)
         val state = JSONObject().put("v", 1).put("rev", rev).put("contacts", contacts).put("groups", groups).put("pages", pages)
-            .put("placed", JSONArray(Store.placed(c).sorted())).toString().toByteArray()
+            .put("placed", JSONArray(Store.placed(c).sorted())).put("app", BuildConfig.VERSION_NAME)
+            .put("write", canWrite(c)).put("edits", edits(c).length()).put("failed", JSONArray(prefs(c).getString("failed", "[]"))).toString().toByteArray()
         val h = sha(state)
         if (h != prefs(c).getString("sent", null)) { r.put("state/phone", state); prefs(c).edit().putString("sent", h).commit() }
         r.put("state/seen", JSONObject().put("t", System.currentTimeMillis()).put("rev", rev).put("h", h).toString().toByteArray())

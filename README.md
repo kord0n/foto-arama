@@ -8,6 +8,8 @@ Gözleri iyi seçmeyen büyükler için ana ekrana büyük fotoğraflı hızlı 
 - Sayfalar rehber gruplarından (Google Kişiler etiketleri dahil) ya da elle seçilen kişilerden oluşur
 - Rehberde ad, numara, fotoğraf veya grup değişince ana ekran kendiliğinden yenilenir
 - Adlar telefonun yazı boyutundan etkilenmeden kutuya sığan en iri boyda yazılır
+- Yeni sürüm uygulamadaki Güncelle düğmesiyle ya da telefon şarjdayken kendiliğinden kurulur
+- Panelde değiştirilen ad ve fotoğraf isterseniz telefon rehberine de yazılır
 - İsterseniz sayfalar web panelinden yönetilir; açılmadıkça bilgiler telefonda kalır
 
 ## Web paneli

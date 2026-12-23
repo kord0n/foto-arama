@@ -76,8 +76,14 @@ function face(name, ph) {
   if (ph) { e.dataset.ph = ph; seen.observe(e); }
   return e;
 }
-const contact = k => S.phone.contacts.find(x => x.k === k);
-const phOf = p => p.custom ? p.ph : contact(p.k)?.ph;
+const first = n => n.trim().split(/\s+/)[0].slice(0, 24);
+// Gönderilen ama telefonun henüz işlemediği rehber değişikliklerini üstüne uygular.
+const contact = k => { const c = S.phone.contacts.find(x => x.k === k), e = S.edits[k]; return c && e ? { ...c, n: e.name ?? c.n, s: e.name ? first(e.name) : c.s, ph: e.ph ?? c.ph } : c; };
+// Rehberde ad değişince kişinin anahtarı da değişebilir; o zaman numaradan bul.
+const ctOf = p => p.k ? contact(p.k) || contact(S.phone.contacts.find(x => x.nums.some(n => digits(n) === digits(p.number)))?.k) : undefined;
+const phOf = p => p.custom ? p.ph : ctOf(p)?.ph;
+const editBook = (ct, v) => { S.edits[ct.k] = { ...S.edits[ct.k], num: ct.nums[0], was: S.edits[ct.k]?.was ?? ct.n, ...v }; };
+const samePerson = ct => S.pages.flatMap(p => p.people).filter(p => ctOf(p)?.k === ct.k);
 async function shrink(file) {
   const bmp = await createImageBitmap(file).catch(() => { throw Error("Bu dosya fotoğraf olarak açılamadı."); });
   const s = Math.min(bmp.width, bmp.height), c = h("canvas", { width: 480, height: 480 }), g = c.getContext("2d");
@@ -116,7 +122,7 @@ async function start(cred) {
   const c = await connect(cred);
   const [phone, want, seenAt] = await Promise.all([getJson(c, "state/phone"), getJson(c, "state/desired"), getJson(c, "state/seen")]);
   if (!phone) throw Error("Bu kodla bağlı bir telefon bulunamadı. Kodu ve proje kimliğini denetleyin.");
-  S = { c, phone, seenAt, rev: Math.max(phone.rev, want?.rev || 0), sel: null, open: null, dirty: false, msg: "" };
+  S = { c, phone, seenAt, rev: Math.max(phone.rev, want?.rev || 0), sel: null, open: null, dirty: false, msg: "", toBook: true, edits: want && want.rev > phone.rev && want.edits || {} };
   S.pages = clone(want && want.rev > phone.rev ? want.pages : phone.pages);
   S.sel = S.pages[0]?.id;
   render();
@@ -130,6 +136,8 @@ function status() {
   if (S.msg) return S.msg;
   if (S.dirty) return "Gönderilmemiş değişiklikler var";
   if ((S.seenAt?.rev || 0) < S.rev) return "Gönderildi. Telefon genelde 15 dakika içinde alır.";
+  if (S.phone.edits && !S.phone.write) return "Rehber değişikliği bekliyor. Telefonda uygulamayı bir kez açıp izin verin.";
+  if (S.phone.failed?.length) return `Rehberde değiştirilemedi: ${S.phone.failed.join(", ")}. Kayıt SIM kartta ya da salt okunur olabilir.`;
   return "Telefonla aynı. Son bağlantı " + (S.seenAt ? new Date(S.seenAt.t).toLocaleString("tr", { day: "numeric", month: "long", hour: "2-digit", minute: "2-digit" }) : "bilinmiyor");
 }
 async function send() {
@@ -138,9 +146,9 @@ async function send() {
   try {
     const cur = await getJson(me.c, "state/desired");
     if (cur && cur.rev > me.rev) throw Error("Sayfalar başka bir tarayıcıdan değiştirilmiş. Yenile düğmesiyle son hali alın.");
-    const rev = Math.max(Date.now(), me.rev + 1), pages = clone(me.pages);
-    await put(me.c, "state/desired", enc.encode(JSON.stringify({ v: 1, rev, pages })));
-    me.rev = rev; me.msg = ""; me.dirty = JSON.stringify(me.pages) !== JSON.stringify(pages);
+    const rev = Math.max(Date.now(), me.rev + 1), pages = clone(me.pages), edits = clone(me.edits), all = () => JSON.stringify([me.pages, me.edits]);
+    await put(me.c, "state/desired", enc.encode(JSON.stringify({ v: 1, rev, pages, edits })));
+    me.rev = rev; me.msg = ""; me.dirty = all() !== JSON.stringify([pages, edits]);
   } catch (x) { me.msg = x.message; }
   me.busy = false; if (S === me) render();
 }
@@ -149,16 +157,18 @@ async function poll() {
   if (!me || document.hidden || me.busy) return;
   try {
     const s = await getJson(me.c, "state/seen");
-    if (S !== me || !s || s.t === me.seenAt?.t) return;
+    if (S !== me || !s) return;
+    if (s.t === me.seenAt?.t && !me.stale) return;
     const fresh = s.h !== me.seenAt?.h ? await getJson(me.c, "state/phone") : null;
     if (S !== me) return;
     me.seenAt = s;
     if (fresh) {
       me.phone = fresh;
-      if (!me.dirty && !me.busy && fresh.rev >= me.rev) { me.pages = clone(fresh.pages); me.rev = fresh.rev; if (!page()) me.sel = me.pages[0]?.id; }
+      if (!me.dirty && !me.busy && fresh.rev >= me.rev) { me.pages = clone(fresh.pages); me.rev = fresh.rev; if (!fresh.edits) me.edits = {}; if (!page()) me.sel = me.pages[0]?.id; }
     }
     // Yazarken ya da pencere açıkken ekranı değiştirme.
-    if (!document.querySelector("dialog[open]") && !document.activeElement?.matches?.("input:not([type=checkbox])") && !drag) render();
+    if (!document.querySelector("dialog[open]") && !document.activeElement?.matches?.("input:not([type=checkbox])") && !drag) { me.stale = false; render(); }
+    else { me.stale = true; document.getElementById("durum").textContent = status(); }
   } catch { /* bir sonraki yoklamada yeniden denenir */ }
 }
 setInterval(poll, 20000);
@@ -183,7 +193,7 @@ function pickContacts(title, taken, done, extra) {
   const q = h("input", { type: "search", "aria-label": "Rehberde ara", placeholder: "Ad ya da numara", oninput: () => draw() });
   const draw = () => {
     const t = fold(q.value.trim()), n = t.replace(/\D/g, "");
-    const hits = S.phone.contacts.filter(c => !taken.has(c.k) && (fold(c.n).includes(t) || n && c.nums.some(x => digits(x).includes(n))));
+    const hits = S.phone.contacts.map(c => contact(c.k)).filter(c => !taken.has(c.k) && (fold(c.n).includes(t) || n && c.nums.some(x => digits(x).includes(n))));
     list.replaceChildren(...hits.map(ct => h("label", {}, h("input", { type: "checkbox", checked: chosen.has(ct.k), onchange: e => {
       e.target.checked ? chosen.set(ct.k, ct) : chosen.delete(ct.k);
       ok.disabled = !chosen.size; ok.textContent = chosen.size ? `${chosen.size} kişiyi ekle` : "Ekle";
@@ -244,7 +254,7 @@ const move = (pg, id, to) => change(() => { const i = pg.people.findIndex(p => p
 function render() {
   const act = document.activeElement?.id, top = scrollY, pg = page();
   app.replaceChildren(
-    h("header", {}, h("div", {}, h("h1", {}, "Fotoğraflı Arama"), h("p", { className: "soft", role: "status" }, status())),
+    h("header", {}, h("div", {}, h("h1", {}, "Fotoğraflı Arama"), h("p", { className: "soft", role: "status", id: "durum" }, status())),
       h("button", { className: "text", onclick: () => S.dirty ? confirmBox("Değişiklikler bırakılsın mı?", "Göndermediğiniz değişiklikler silinir ve son hali yüklenir.", "Bırak", reload) : reload() }, "Yenile"),
       h("button", { className: "text", onclick: () => { const out = () => { localStorage.removeItem(KEY); urls.clear(); login(); }; S.dirty ? confirmBox("Çıkılsın mı?", "Göndermediğiniz değişiklikler silinir.", "Çık", out) : out(); } }, "Çıkış"),
       h("button", { id: "send", className: "pill main", disabled: !S.dirty || !!S.busy, onclick: send }, "Telefona gönder")),
@@ -282,7 +292,7 @@ function editPage(pg) {
     h("button", { className: "text red", onclick: () => confirmBox(`"${pg.title}" silinsin mi?`, "Rehberdeki kişiler silinmez. Sayfa ana ekrandaysa telefondan ayrıca kaldırılmalı.", "Sil", () => change(() => { S.pages = S.pages.filter(p => p !== pg); S.sel = S.pages[0]?.id; })) }, "Sayfayı sil"));
 }
 function editPerson(pg, p) {
-  const ct = contact(p.k), i = pg.people.indexOf(p), err = h("p", { className: "err", role: "alert" });
+  const ct = ctOf(p), book = ct && "write" in S.phone, i = pg.people.indexOf(p), err = h("p", { className: "err", role: "alert" });
   const name = h("input", { id: "kisi", value: p.label, maxLength: 24, onchange: () => {
     const v = name.value.trim(); change(() => { p.auto = !v && !!ct; p.label = v || (ct ? ct.s.slice(0, 24) : p.label); });
   } });
@@ -293,8 +303,15 @@ function editPerson(pg, p) {
       const me = S, b = await shrink(file.files[0]), all = new Uint8Array(32 + b.length); all.set(me.c.bytes); all.set(b, 32);
       const hash = hex(await crypto.subtle.digest("SHA-256", all)).slice(0, 32);
       await put(me.c, "photos/" + hash, b);
-      if (S === me) change(() => { p.custom = true; p.ph = hash; });
+      if (S === me) change(() => {
+        if (book && me.toBook) { editBook(ct, { ph: hash }); samePerson(ct).forEach(x => { x.custom = false; delete x.ph; }); }
+        else { p.custom = true; p.ph = hash; }
+      });
     } catch (x) { err.textContent = x.message; }
+  } });
+  const full = book && h("input", { id: "rehber", value: ct.n, maxLength: 80, onchange: () => {
+    const v = full.value.trim(); if (!v || v === ct.n) { full.value = ct.n; return; }
+    change(() => { const same = samePerson(ct); editBook(ct, { name: v }); same.forEach(x => { if (x.auto) x.label = first(v); }); });
   } });
   const nums = ct ? [...ct.nums] : [], other = !nums.some(n => digits(n) === digits(p.number));
   const own = h("input", { id: "no", type: "tel", maxLength: 32, value: other ? p.number : "", placeholder: "Başka numara", onchange: () => {
@@ -305,10 +322,12 @@ function editPerson(pg, p) {
   return h("section", { className: "card side", "aria-label": "Kişi ayarları" },
     h("div", { className: "row" }, face(p.label, phOf(p)), h("div", { className: "grow" }, h("button", { id: "foto", className: "text", onclick: () => file.click() }, "Fotoğraf seç"),
       p.custom && h("button", { className: "text", onclick: () => change(() => { p.custom = false; delete p.ph; }) }, ct?.ph ? "Rehberdekini kullan" : "Fotoğrafı kaldır"), file)), err,
-    h("label", { className: "f" }, "Görünen ad", name),
+    book && h("label", { className: "sw" }, h("span", {}, "Fotoğrafı rehbere de kaydet"), h("input", { id: "defter", type: "checkbox", role: "switch", checked: S.toBook, onchange: e => { S.toBook = e.target.checked; } })),
+    book && h("label", { className: "f" }, "Rehberdeki ad", full),
+    h("label", { className: "f" }, "Ana ekrandaki ad", name),
     h("fieldset", { className: "nums" }, h("legend", {}, "Aranacak numara"), nums.map(n => h("label", {}, h("input", { type: "radio", name: "num", checked: digits(n) === digits(p.number), onchange: () => change(() => { p.number = n; p.numAuto = true; }) }), n)),
       h("label", { className: "f" }, nums.length ? "" : null, own)),
-    h("p", { className: "soft" }, ct ? "Buradaki değişiklik yalnızca bu sayfayı etkiler, telefon rehberini değiştirmez." : "Bu kişi telefon rehberinde yok."),
+    h("p", { className: "soft" }, book ? "Rehberdeki ad ve fotoğraf telefonun rehberinde değişir. Ana ekrandaki ad ve numara yalnızca bu sayfayı etkiler." : ct ? "Rehberi de değiştirebilmek için telefondaki uygulamayı güncelleyin." : "Bu kişi telefon rehberinde yok."),
     h("div", { className: "row" }, h("button", { id: "one", className: "pill", disabled: i === 0, onclick: () => move(pg, p.id, i - 1) }, "Öne al"),
       h("button", { id: "geri", className: "pill", disabled: i === pg.people.length - 1, onclick: () => move(pg, p.id, i + 1) }, "Geriye al")),
     h("div", { className: "row" }, h("button", { className: "text", onclick: () => { S.open = null; render(); if (NARROW.matches) scrollTo(0, 0); } }, "Kapat"),

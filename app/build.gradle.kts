@@ -14,8 +14,8 @@ android {
         applicationId = "com.fotoarama.app"
         minSdk = 31
         targetSdk = 36
-        versionCode = 3
-        versionName = "3.0"
+        versionCode = (findProperty("kod") as String?)?.toInt() ?: 4
+        versionName = findProperty("surum") as String? ?: "4.0" // GitHub etiketi "v" + bu ad olmalı.
     }
     signingConfigs {
         if (ks.containsKey("password")) create("release") {

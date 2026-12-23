@@ -156,7 +156,7 @@ class PhotoWidget : AppWidgetProvider() {
 class SyncJob : JobService() {
     override fun onStartJob(p: JobParameters): Boolean {
         thread {
-            try { Cloud.tick(applicationContext) } finally {
+            try { if (p.jobId == UPDATE) Updater.nightly(applicationContext) else Cloud.tick(applicationContext) } finally {
                 jobFinished(p, false)
                 if (p.jobId == WATCH) watch(applicationContext)
             }
@@ -168,6 +168,13 @@ class SyncJob : JobService() {
     companion object {
         private const val WATCH = 1
         private const val POLL = 2
+        private const val UPDATE = 3
+
+        private fun nightly(c: Context) {
+            val js = c.getSystemService(JobScheduler::class.java)
+            if (js.getPendingJob(UPDATE) == null) js.schedule(JobInfo.Builder(UPDATE, ComponentName(c, SyncJob::class.java))
+                .setPeriodic(24 * 3_600_000L).setRequiresCharging(true).setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).build())
+        }
 
         /** Webdeki değişikliği yoklar; Android'in izin verdiği en kısa aralık 15 dakikadır. */
         private fun poll(c: Context) {
@@ -178,7 +185,7 @@ class SyncJob : JobService() {
         }
 
         fun watch(c: Context) {
-            poll(c)
+            poll(c); nightly(c)
             val uri = JobInfo.TriggerContentUri(ContactsContract.AUTHORITY_URI, JobInfo.TriggerContentUri.FLAG_NOTIFY_FOR_DESCENDANTS)
             c.getSystemService(JobScheduler::class.java).schedule(
                 JobInfo.Builder(WATCH, ComponentName(c, SyncJob::class.java)).addTriggerContentUri(uri)
