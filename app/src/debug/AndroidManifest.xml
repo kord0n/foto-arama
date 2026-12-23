@@ -1,0 +1,4 @@
+<!-- Yalnızca yerel deneme sunucusu için: yayınlanan sürümde şifresiz bağlantı kapalıdır. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application android:usesCleartextTraffic="true" />
+</manifest>

@@ -31,6 +31,8 @@ data class Person(
     val photoSrc: String? = null,
     /** Ad rehberden geliyorsa true; elle değiştirilince eşitleme dokunmaz. */
     val autoLabel: Boolean = true,
+    /** false ise numara webden yazılmıştır; eşitleme dokunmaz. */
+    val autoNumber: Boolean = true,
 )
 
 data class Page(
@@ -68,7 +70,7 @@ object Store {
                 val p = ps.getJSONObject(j)
                 // 1.0 kayıtlarında kaynak bilgisi yok: kullanıcının seçtiği ad ve fotoğrafı koru.
                 Person(p.getString("id"), p.getString("key"), p.getString("label"), p.getString("number"), p.str("photo"),
-                    p.str("src") ?: if (p.has("photo")) CUSTOM else null, p.optBoolean("auto", false))
+                    p.str("src") ?: if (p.has("photo")) CUSTOM else null, p.optBoolean("auto", false), p.optBoolean("autoNum", true))
             }, o.str("group"), o.optBoolean("big", false))
         }
     }
@@ -80,7 +82,7 @@ object Store {
             val ps = JSONArray()
             pg.people.forEach { p ->
                 ps.put(JSONObject().put("id", p.id).put("key", p.contactKey).put("label", p.label).put("number", p.number)
-                    .put("auto", p.autoLabel).putOpt("photo", p.photo).putOpt("src", p.photoSrc))
+                    .put("auto", p.autoLabel).put("autoNum", p.autoNumber).putOpt("photo", p.photo).putOpt("src", p.photoSrc))
             }
             arr.put(JSONObject().put("id", pg.id).put("title", pg.title).put("people", ps).put("big", pg.big).putOpt("group", pg.group))
         }
@@ -110,6 +112,7 @@ object Store {
         val members = pg.group?.let { g -> book.groups.find { it.title == g }?.members }.orEmpty()
         val taken = HashSet<String>()
         val kept = pg.people.mapNotNull { p ->
+            if (p.contactKey.isEmpty()) return@mapNotNull p // Webden eklenen, rehberde olmayan kişi.
             // Kişi başka hesaba taşınınca anahtarı değişir; o zaman numaradan bul.
             val pool = if (members.isNotEmpty()) members else book.contacts
             val ct = pool.find { it.key == p.contactKey } ?: pool.find { x -> x.numbers.any { digits(it) == digits(p.number) } }
@@ -124,7 +127,7 @@ object Store {
     }
 
     private fun refresh(c: Context, p: Person, ct: Contact): Person {
-        val number = ct.numbers.find { digits(it) == digits(p.number) } ?: ct.numbers.first()
+        val number = if (!p.autoNumber) p.number else ct.numbers.find { digits(it) == digits(p.number) } ?: ct.numbers.first()
         val src = ct.photo?.toString()
         val base = p.copy(contactKey = ct.key, number = number, label = if (p.autoLabel) ct.short else p.label)
         if (p.photoSrc == CUSTOM || p.photoSrc == src) return base
@@ -157,6 +160,7 @@ object Store {
     }
 
     // Fotoğraflar
+    fun photoFile(c: Context, name: String) = File(photoDir(c), name)
     private fun photoDir(c: Context) = File(c.filesDir, "photos").apply { mkdirs() }
 
     fun importPhoto(c: Context, uri: Uri): String? = runCatching {

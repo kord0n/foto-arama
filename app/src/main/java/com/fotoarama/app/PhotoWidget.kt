@@ -156,17 +156,32 @@ class PhotoWidget : AppWidgetProvider() {
 class SyncJob : JobService() {
     override fun onStartJob(p: JobParameters): Boolean {
         thread {
-            try { Store.sync(applicationContext) } finally { jobFinished(p, false); watch(applicationContext) }
+            try { Cloud.tick(applicationContext) } finally {
+                jobFinished(p, false)
+                if (p.jobId == WATCH) watch(applicationContext)
+            }
         }
         return true
     }
-    override fun onStopJob(p: JobParameters): Boolean { watch(applicationContext); return false }
+    override fun onStopJob(p: JobParameters): Boolean { if (p.jobId == WATCH) watch(applicationContext); return false }
 
     companion object {
+        private const val WATCH = 1
+        private const val POLL = 2
+
+        /** Webdeki değişikliği yoklar; Android'in izin verdiği en kısa aralık 15 dakikadır. */
+        private fun poll(c: Context) {
+            val js = c.getSystemService(JobScheduler::class.java)
+            if (!Cloud.linked(c)) js.cancel(POLL)
+            else if (js.getPendingJob(POLL) == null) js.schedule(JobInfo.Builder(POLL, ComponentName(c, SyncJob::class.java))
+                .setPeriodic(15 * 60_000L).setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).build())
+        }
+
         fun watch(c: Context) {
+            poll(c)
             val uri = JobInfo.TriggerContentUri(ContactsContract.AUTHORITY_URI, JobInfo.TriggerContentUri.FLAG_NOTIFY_FOR_DESCENDANTS)
             c.getSystemService(JobScheduler::class.java).schedule(
-                JobInfo.Builder(1, ComponentName(c, SyncJob::class.java)).addTriggerContentUri(uri)
+                JobInfo.Builder(WATCH, ComponentName(c, SyncJob::class.java)).addTriggerContentUri(uri)
                     .setTriggerContentUpdateDelay(3_000).setTriggerContentMaxDelay(30_000).build())
         }
     }

@@ -1,0 +1,13 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{db}/documents {
+    // Oda adı koddan üretilen 128 bitlik değerdir; listeleme kapalı olduğu için bilmeyen bulamaz.
+    match /rooms/{room}/{col}/{doc} {
+      allow get, delete: if room.matches('^[0-9a-f]{32}$');
+      allow create, update: if room.matches('^[0-9a-f]{32}$')
+        && col in ['state', 'photos']
+        && request.resource.data.keys().hasOnly(['d'])
+        && request.resource.data.d is bytes;
+    }
+  }
+}

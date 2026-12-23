@@ -81,6 +81,7 @@ private val Dark = darkColorScheme(primary = Color(0xFF7DB0FF), onPrimary = Colo
 sealed interface Screen {
     data object Pages : Screen
     data object Add : Screen
+    data object Web : Screen
     /** pageId boşsa yeni sayfa kurulur. */
     data class Pick(val pageId: String?) : Screen
     data class Edit(val pageId: String) : Screen
@@ -113,7 +114,7 @@ private fun App(resumes: Int) {
     if (!ok) {
         Column(Modifier.fillMaxSize().systemBarsPadding().verticalScroll(rememberScrollState()).padding(24.dp)) {
             BigTitle("Fotoğraflı Arama")
-            Text("Rehberdeki kişileri göstermek ve fotoğrafa dokununca aramak için iki izin gerekir. Uygulamanın internet erişimi yoktur, bilgiler telefonda kalır.", fontSize = 17.sp)
+            Text("Rehberdeki kişileri göstermek ve fotoğrafa dokununca aramak için iki izin gerekir. Web yönetimini açmadığınız sürece bilgiler telefonda kalır.", fontSize = 17.sp)
             Spacer(Modifier.height(28.dp))
             Pill("İzin ver", Modifier.fillMaxWidth()) { ask.launch(arrayOf(Manifest.permission.READ_CONTACTS, Manifest.permission.CALL_PHONE)) }
             if (asked) TextButton({
@@ -125,10 +126,11 @@ private fun App(resumes: Int) {
     var screen by remember { mutableStateOf<Screen>(Screen.Pages) }
     var book by remember { mutableStateOf<Book?>(null) }
     LaunchedEffect(resumes, ok) {
-        withContext(Dispatchers.IO) { Store.sync(c); SyncJob.watch(c); book = runCatching { loadBook(c) }.getOrNull() }
+        withContext(Dispatchers.IO) { Store.sync(c); book = runCatching { loadBook(c) }.getOrNull(); SyncJob.watch(c); Cloud.tick(c) }
     }
     when (val s = screen) {
         Screen.Pages -> PagesScreen(resumes) { screen = it }
+        Screen.Web -> WebScreen { screen = it }
         Screen.Add -> AddScreen(book) { screen = it }
         is Screen.Pick -> key(s) { PickScreen(s.pageId, book?.contacts) { screen = it } }
         is Screen.Edit -> EditScreen(s.pageId, book) { screen = it }
@@ -213,20 +215,23 @@ private fun PagesScreen(resumes: Int, go: (Screen) -> Unit) {
     val pages = Store.pages
     val placed = remember(resumes, Store.widgetTick, pages) { Store.placed(c) }
     var manual by remember { mutableStateOf(false) }
+    val linked = remember(Cloud.tick, resumes) { Cloud.linked(c) }
+    var webNote by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxSize().systemBarsPadding().verticalScroll(rememberScrollState()).padding(horizontal = 12.dp)) {
         BigTitle("Fotoğraflı Arama")
         Group {
             Item("Rehberle eşitle", if (Store.lastSync == 0L) "Henüz eşitlenmedi" else "Son eşitleme " +
-                DateUtils.formatDateTime(c, Store.lastSync, DateUtils.FORMAT_SHOW_TIME or DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_ABBREV_MONTH), true,
+                DateUtils.formatDateTime(c, Store.lastSync, DateUtils.FORMAT_SHOW_TIME or DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_ABBREV_MONTH), false,
                 { Box(Modifier.size(52.dp), Alignment.Center) { Icon(Icons.Filled.Refresh, null, tint = MaterialTheme.colorScheme.primary) } }) {
-                scope.launch(Dispatchers.IO) { Store.sync(c) }
+                scope.launch(Dispatchers.IO) { Cloud.tick(c) }
             }
+            Item("Web'den yönetim", if (linked) Cloud.status(c) else "Kapalı", true, { Spacer(Modifier.size(52.dp)) }, { Chevron() }) { go(Screen.Web) }
         }
         Head("Sayfalar")
         Group {
             pages.forEach { pg ->
                 val missing = (0 until pg.parts).firstOrNull { pg.slot(it) !in placed }
-                Item(pg.title, "${pg.people.size} kişi, " + when {
+                Item(pg.title, last = linked && pg == pages.last(), sub = "${pg.people.size} kişi, " + when {
                     missing == null -> "ana ekranda"
                     missing == 0 -> "ana ekranda değil"
                     else -> "${missing + 1}. bölümü ana ekranda değil"
@@ -234,13 +239,16 @@ private fun PagesScreen(resumes: Int, go: (Screen) -> Unit) {
                     if (missing != null && pg.people.isNotEmpty()) Button({ if (!pin(c, pg.slot(missing))) manual = true },
                         colors = ButtonDefaults.buttonColors(MaterialTheme.colorScheme.primaryContainer, MaterialTheme.colorScheme.onPrimaryContainer)) { Text("Ekle") }
                     else Chevron()
-                }) { go(Screen.Edit(pg.id)) }
+                }) { if (linked) webNote = true else go(Screen.Edit(pg.id)) }
             }
-            Item("Sayfa ekle", last = true, lead = { Box(Modifier.size(52.dp), Alignment.Center) { Icon(Icons.Filled.Add, null, tint = MaterialTheme.colorScheme.primary) } }) { go(Screen.Add) }
+            if (linked && pages.isEmpty()) Note("Sayfaları web panelinden oluşturun.")
+            if (!linked) Item("Sayfa ekle", last = true, lead = { Box(Modifier.size(52.dp), Alignment.Center) { Icon(Icons.Filled.Add, null, tint = MaterialTheme.colorScheme.primary) } }) { go(Screen.Add) }
         }
         Note("Rehberde ad, numara veya fotoğraf değişince ana ekran da kendiliğinden yenilenir." +
             if (placed.isNotEmpty()) "\n\nSayfalar bozulmasın diye telefonun Ayarlar > Ana ekran bölümünden \"Ana ekran düzenini kilitle\" seçeneğini açın." else "")
     }
+    if (webNote) AlertDialog({ webNote = false }, { TextButton({ webNote = false }) { Text("Tamam") } },
+        title = { Text("Webden yönetiliyor") }, text = { Text("Sayfaları web panelinden düzenleyin. Telefonda düzenlemek için önce web yönetimini kapatın.") })
     if (manual) AlertDialog({ manual = false }, { TextButton({ manual = false }) { Text("Tamam") } },
         title = { Text("Elle ekleyin") },
         text = { Text("Ana ekranda boş yere basılı tutun, Widget'lar içinden Fotoğraflı Arama'yı seçin, sonra sayfayı işaretleyin.") })
@@ -512,4 +520,47 @@ class PickPageActivity : ComponentActivity() {
             }
         }
     }
+}
+
+// ---------- Web yönetimi ----------
+
+@Composable
+private fun WebScreen(go: (Screen) -> Unit) {
+    val c = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val linked = remember(Cloud.tick) { Cloud.linked(c) }
+    var project by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var askOff by remember { mutableStateOf(false) }
+    fun run(f: () -> String?) { busy = true; error = null; scope.launch { error = withContext(Dispatchers.IO) { f() }; busy = false } }
+    BackHandler { go(Screen.Pages) }
+    Column(Modifier.fillMaxSize().systemBarsPadding().imePadding()) {
+        Bar("Web'den yönetim", { go(Screen.Pages) })
+        Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 12.dp)) {
+            if (!linked) {
+                Group { Field(project, "Firebase proje kimliği", Modifier.padding(horizontal = 20.dp, vertical = 18.dp)) { project = it.trim().take(64) } }
+                Note("Rehberdeki adlar, numaralar ve fotoğraflar bu telefonda şifrelenir ve kendi Firebase projenize gönderilir. Yalnızca birazdan görünecek kodu bilen açabilir. Telefonun sahibine haber verip onayını alın.")
+                Pill(if (busy) "Bağlanıyor" else "Bağla", Modifier.fillMaxWidth(), project.isNotEmpty() && !busy) { run { Cloud.link(c, project) } }
+            } else {
+                Head("Panel kodu")
+                Group {
+                    Text(Cloud.code(c).chunked(4).chunked(2).joinToString("\n") { it.joinToString("  ") }, Modifier.fillMaxWidth().padding(vertical = 24.dp),
+                        fontSize = 32.sp, lineHeight = 44.sp, fontWeight = FontWeight.Medium, textAlign = TextAlign.Center)
+                }
+                Note("Kodu web paneline yazın. Kodu bilen herkes rehberi görebilir ve sayfaları değiştirebilir, kimseyle paylaşmayın.")
+                Group {
+                    Item("Firebase projesi", Cloud.project(c))
+                    Item(if (busy) "Eşitleniyor" else "Şimdi eşitle", Cloud.status(c), true) { if (!busy) run { Cloud.tick(c) } }
+                }
+                Note("Webdeki değişiklikler yaklaşık 15 dakikada bir alınır. Telefon uykudaysa gecikebilir.")
+                Pill("Web yönetimini kapat", Modifier.fillMaxWidth(), !busy, true) { askOff = true }
+            }
+            error?.let { Text(it, Modifier.padding(20.dp), color = MaterialTheme.colorScheme.error, fontSize = 16.sp) }
+        }
+    }
+    if (askOff) AlertDialog({ askOff = false },
+        { TextButton({ askOff = false; run { Cloud.unlink(c) } }) { Text("Kapat", color = MaterialTheme.colorScheme.error) } },
+        dismissButton = { TextButton({ askOff = false }) { Text("İptal") } }, title = { Text("Web yönetimi kapatılsın mı?") },
+        text = { Text("Buluttaki şifreli veriler silinir ve kod geçersiz olur. Ana ekrandaki sayfalar kalır.") })
 }
