@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">Fotoğraflı Arama</string>
+    <string name="widget_name">Fotoğraflı arama sayfası</string>
+    <string name="widget_desc">Bir sayfadaki kişileri büyük fotoğraflarla gösterir. Dokununca arar.</string>
+</resources>

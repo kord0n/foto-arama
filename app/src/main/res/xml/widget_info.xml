@@ -1,0 +1,12 @@
+<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+    android:minWidth="300dp" android:minHeight="480dp"
+    android:minResizeWidth="150dp" android:minResizeHeight="200dp"
+    android:targetCellWidth="4" android:targetCellHeight="6"
+    android:resizeMode="horizontal|vertical"
+    android:updatePeriodMillis="0"
+    android:initialLayout="@layout/widget"
+    android:previewLayout="@layout/widget_preview"
+    android:description="@string/widget_desc"
+    android:configure="com.fotoarama.app.PickPageActivity"
+    android:widgetFeatures="reconfigurable"
+    android:widgetCategory="home_screen" />
